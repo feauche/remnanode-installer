@@ -5,7 +5,7 @@
 #              firewall, fail2ban, kernel hardening, сеть/лимиты, авто-обновления,
 #              анти-флуд, установка Docker + ноды Remnawave, Docker+UFW fix,
 #              и команда управления `nodectl` (geoblock, IPv6/ICMP, SYNPROXY,
-#              Psiphon для Gemini, WARP Native, Selfsteal для Reality).
+#              Psiphon для Gemini, WARP Native, zapret2, Selfsteal для Reality).
 #===============================================================================
 
 set -uo pipefail
@@ -116,6 +116,7 @@ install_nodectl() {
 #!/usr/bin/env bash
 # nodectl — управление безопасностью сервера-ноды
 set -uo pipefail
+umask 022   # как у установщика: файлы и папки, которые создаёт nodectl (systemd, compose), — не для записи всем
 
 G='\033[0;32m'; B='\033[0;34m'; R='\033[1;31m'; Y='\033[1;33m'; C='\033[0;36m'; GR='\033[0;90m'; N='\033[0m'
 
@@ -206,10 +207,13 @@ show_status() {
         fi
     fi
     if [[ -f "$NODE_COMPOSE" ]]; then
-        if _xray_custom_on; then
-            printf "  %-24s %b\n" "Xray-core" "${Y}кастомный${N}"
+        local xv; xv=$(_xray_cver)
+        if _panel_core_on; then
+            printf "  %-24s %b\n" "Xray-core" "${Y}из панели${N} ${xv:-—}"
+        elif _xray_custom_on; then
+            printf "  %-24s %b\n" "Xray-core" "${Y}кастомный${N} ${xv:-—}"
         else
-            printf "  %-24s %b\n" "Xray-core" "${G}дефолт${N}"
+            printf "  %-24s %b\n" "Xray-core" "${G}дефолт${N} ${xv:-—}"
         fi
     fi
     echo ""
@@ -901,6 +905,145 @@ menu_warp() {
     done
 }
 
+# ---------- zapret2 через zator (AloofLibra/zator; загрузчик z2r — AloofLibra/z4r) ----------
+# zapret2 ставится на сервер и обходит замедление и блокировки по имени для его исходящих соединений,
+# в том числе для Xray ноды (network_mode: host), — в панели ничего настраивать не нужно.
+# Установщик zator задаёт вопросы, nodectl отвечает на них сам: без ПО туннелирования (3proxy там
+# с общим паролем), без веб-панели (она без пароля), без статистики (там Enter — согласие),
+# официальная сборка zapret2 (bol-van), новейшая версия; автообновление zator выключено.
+Z2R_URL="https://raw.githubusercontent.com/AloofLibra/z4r/z2r/z2r"
+ZAPRET2_DIR="/opt/zapret2"
+ZATOR_DIR="/opt/zator"
+_zapret_installed() { [[ -f "$ZAPRET2_DIR/config" && -d "$ZATOR_DIR/extra_strats" ]]; }   # как проверяет сам zator
+_zapret_running() { pidof nfqws2 >/dev/null 2>&1; }
+# Статистика zator — выключена: без этой записи zator спросит про неё сам, а Enter там — согласие.
+_zapret_tel_off() {
+    local f="$ZATOR_DIR/z2r_lib/telemetry.config"
+    mkdir -p "$ZATOR_DIR/z2r_lib"
+    if grep -q '^tel_enabled=' "$f" 2>/dev/null; then sed -i 's/^tel_enabled=.*/tel_enabled=0/' "$f"; else echo "tel_enabled=0" >> "$f"; fi
+}
+_zapret_ver() {
+    local z q
+    z=$(sed -n 's/^ZATOR_VERSION="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$ZATOR_DIR/extra_strats/cache/deploy/version.env" 2>/dev/null | head -1)
+    q=$("$ZAPRET2_DIR/nfq2/nfqws2" --version 2>/dev/null | head -1 | sed -n 's/.*github version \([^ ]*\).*/\1/p')
+    echo "zator ${z:-?}, zapret2 ${q:-?}"
+}
+
+zapret_install() {
+    local t rc
+    if _zapret_installed; then
+        echo -e "${Y}zapret2 уже установлен${N} ($(_zapret_ver)). Стратегии и обновление — меню zator (пункт 2)."
+        return 0
+    fi
+    command -v curl >/dev/null 2>&1 || apt-get install -y -qq curl >/dev/null 2>&1
+    echo -e "${C}Ставлю zator и zapret2 — несколько минут. На вопросы установщика nodectl отвечает сам:${N}"
+    echo -e "${GR}без веб-панели и ПО туннелирования, без статистики, официальная сборка zapret2, новейшая версия;${N}"
+    echo -e "${GR}автообновление zator выключено.${N}"
+    t=$(mktemp -d)
+    if ! curl -fsSL "$Z2R_URL" -o "$t/z2r"; then
+        rm -rf "$t"; echo -e "${R}Не удалось скачать загрузчик zator.${N}"; return 1
+    fi
+    # Z2R_NO_EXEC=1 — только развернуть zator (команда z2r, /opt/zator, /opt/z2r.sh), его меню не открывать.
+    ( cd "$t" && Z2R_NO_EXEC=1 sh ./z2r -no-update --variant=core </dev/null ); rc=$?
+    rm -rf "$t"
+    if [[ $rc -ne 0 || ! -f /opt/z2r.sh ]]; then echo -e "${R}zator не развернулся — смотрите вывод выше.${N}"; return 1; fi
+    _zapret_tel_off
+    if [[ ! -s "$ZATOR_DIR/extra_strats/cache/zapret2_flavor" ]]; then
+        mkdir -p "$ZATOR_DIR/extra_strats/cache"; echo official > "$ZATOR_DIR/extra_strats/cache/zapret2_flavor"
+    fi
+    # Все ответы — Enter, то есть по умолчанию: ПО туннелирования — пропустить, сборка — из файла выше
+    # (официальная), версия — новейшая, веб-панель — нет, «press enter» установщика zapret2 — дальше.
+    # Лишний Enter в меню zator ничего не делает, 0 — выход из него.
+    ( cd /opt && { printf '\n%.0s' {1..8}; printf '0\n0\n0\n'; } | bash ./z2r.sh )
+    _zapret_tel_off
+    if _zapret_installed && _zapret_running; then
+        echo -e "${G}zapret2 установлен и работает${N} ($(_zapret_ver))."
+        echo -e "${GR}Стратегии, проверка сайтов, обновление — меню zator: пункт 2 здесь или команда z2r.${N}"
+    elif _zapret_installed; then
+        echo -e "${Y}zapret2 установлен, но не запущен: меню zator (пункт 2) → 666 — ошибки nfqws2.${N}"; return 1
+    else
+        echo -e "${R}zapret2 не установился — смотрите вывод выше. Вручную: z2r${N}"; return 1
+    fi
+}
+
+zapret_zator_menu() {
+    _zapret_installed || { echo -e "${Y}Не установлен.${N}"; pause; return 1; }
+    _zapret_tel_off
+    echo -e "${GR}Первый вопрос zator — «Установить ПО для туннелирования?»: Enter (пропустить). Выход из меню — 0.${N}"
+    sleep 2
+    if command -v z2r >/dev/null 2>&1; then z2r; else ( cd /opt && bash ./z2r.sh ); fi
+}
+
+zapret_restart() {
+    _zapret_installed || { echo -e "${Y}Не установлен.${N}"; return 1; }
+    echo -e "${C}Перезапускаю zapret2...${N}"
+    # Так же, как перезапускает сам zator (пункт 22 его меню).
+    setsid "$ZAPRET2_DIR/init.d/sysv/zapret2" restart </dev/null >/dev/null 2>&1
+    sleep 2
+    if _zapret_running; then echo -e "${G}Готово.${N}"; else echo -e "${R}nfqws2 не запустился: меню zator (пункт 2) → 666 — ошибки.${N}"; return 1; fi
+}
+
+zapret_uninstall() {
+    local a web=0
+    if ! _zapret_installed && [[ ! -d "$ZATOR_DIR" && ! -d "$ZAPRET2_DIR" && ! -e /opt/z2r.sh ]]; then
+        echo -e "${Y}Не установлен.${N}"; return 0
+    fi
+    read -rp "  Удалить zator и zapret2? [y/N]: " a || return 0
+    case "${a:-}" in y|Y|yes|YES|д|Д|да|Да|ДА) ;; *) echo "Отменено."; return 0 ;; esac
+    [[ -d "$ZATOR_DIR/webui" ]] && web=1
+    if _zapret_installed && [[ -f /opt/z2r.sh ]]; then
+        _zapret_tel_off
+        # Как пункт 4 меню zator: ПО туннелирования — пропустить (Enter), 4 — удаление, 5 — подтвердить,
+        # бэкап — нет (0), «press enter» удаления zapret2 и «Enter для продолжения» — Enter, 0 — выход.
+        ( cd /opt && printf '\n4\n5\n0\n\n\n0\n0\n0\n' | bash ./z2r.sh )
+    else
+        # Неполная установка (сбой посреди): меню zator тут не годится — оно начнёт ставить заново.
+        [[ -f "$ZAPRET2_DIR/uninstall_easy.sh" ]] && sh "$ZAPRET2_DIR/uninstall_easy.sh" </dev/null
+        systemctl disable --now z2r-strategy-validator >/dev/null 2>&1 || true
+        rm -f /etc/systemd/system/z2r-strategy-validator.service; systemctl daemon-reload 2>/dev/null || true
+        rm -rf "$ZAPRET2_DIR" "$ZATOR_DIR"
+    fi
+    rm -f /usr/local/bin/z2r /opt/bin/z2r /opt/z2r.sh /opt/z2r.conf
+    if _zapret_installed || _zapret_running || [[ -d "$ZATOR_DIR" || -d "$ZAPRET2_DIR" ]]; then
+        echo -e "${R}Удалилось не всё — смотрите вывод выше.${N}"; return 1
+    fi
+    echo -e "${G}zator и zapret2 удалены.${N}"
+    [[ $web -eq 1 ]] && echo -e "${GR}Веб-панель zator ставила пакет busybox-static: если он больше не нужен — apt purge -y busybox-static${N}"
+    return 0
+}
+
+menu_zapret() {
+    local a
+    while true; do
+        hdr "zapret2 (zator) — обход замедления YouTube и блокировок"
+        if _zapret_installed; then
+            if _zapret_running; then echo -e "  Статус: ${G}установлен, работает${N} ${GR}($(_zapret_ver))${N}"
+            else echo -e "  Статус: ${Y}установлен, не запущен${N} ${GR}($(_zapret_ver))${N}"; fi
+        else
+            echo -e "  Статус: ${GR}не установлен${N}"
+        fi
+        echo ""
+        echo -e "  ${GR}Работает для исходящих соединений сервера, в том числе Xray ноды: в панели ничего${N}"
+        echo -e "  ${GR}настраивать не нужно. От блокировки по IP (Instagram и т. п.) не спасает.${N}"
+        echo ""
+        echo "  1) Установить (без вопросов)"
+        echo "  2) Меню zator: стратегии, проверка сайтов, обновление (пункт 5)"
+        echo "  3) Перезапустить zapret2"
+        echo "  4) Удалить"
+        echo ""
+        echo "  0) Назад"
+        read -rp "$PROMPT" a || return
+        case "${a:-}" in
+            1) zapret_install; pause ;;
+            2) zapret_zator_menu ;;
+            3) zapret_restart; pause ;;
+            4) zapret_uninstall; pause ;;
+            0|q|"") return ;;
+            *) echo -e "${Y}Неверный выбор.${N}"; sleep 1 ;;
+        esac
+    done
+}
+
 # ---------- Кастомный Xray-core ----------
 _xray_arch() {
     case "$(uname -m)" in
@@ -910,7 +1053,10 @@ _xray_arch() {
         *) echo "" ;;
     esac
 }
-_xray_cver() { docker exec remnanode xray version 2>/dev/null | head -1 | awk '{print $2}'; }
+# Версия ядра, которое нода запускает на самом деле, — по ссылке rw-core (нода 3.x; на 2.x ссылки нет — сам
+# xray). Её же нода сообщает панели. _xray_bver — ядро в /usr/local/bin/xray: из образа или своё (том).
+_xray_cver() { timeout 5 docker exec remnanode sh -c '[ -e /usr/local/bin/rw-core ] && exec /usr/local/bin/rw-core version; exec xray version' 2>/dev/null | head -1 | awk '{print $2}'; }
+_xray_bver() { timeout 5 docker exec remnanode xray version 2>/dev/null | head -1 | awk '{print $2}'; }
 # То же после пересоздания: контейнеру нужно несколько секунд, ждём до 20 с.
 _xray_cver_wait() {
     local i v
@@ -918,6 +1064,35 @@ _xray_cver_wait() {
         v=$(_xray_cver); [[ -n "$v" ]] && { echo "$v"; return 0; }
         sleep 2
     done
+}
+# С ноды 3.1 ядро может задать и панель: geodata → core в JSON профиля конфигурации (или в сниппете). Нода
+# скачивает его в xray-custom и ведёт rw-core туда — при каждом запуске Xray по команде панели, поэтому
+# пересоздание и nodectl update его не убирают. Пока оно задано, ядро в /usr/local/bin/xray нода не запускает;
+# core убрали и сохранили — панель перезапускает Xray, и нода возвращается на /usr/local/bin/xray.
+PANEL_CORE="/usr/local/bin/xray-custom"
+_panel_core_on() { [[ "$(timeout 5 docker exec remnanode readlink /usr/local/bin/rw-core 2>/dev/null)" == "$PANEL_CORE" ]]; }
+_panel_core_hint() {
+    local v b; v=$(_xray_cver); b=$(_xray_bver)
+    echo -e "${Y}Нода запускает ядро из панели Remnawave (версия ${v:-—}) — оно главнее ядра из образа и своего из nodectl.${N}"
+    echo -e "${GR}Оно задано в панели: Профили (Config Profiles) → профиль этой ноды → geodata → core, бывает и в сниппете.${N}"
+    echo -e "${GR}Уберите core и сохраните (сниппет — «применить сейчас»): панель перезапустит Xray, и нода вернётся на ядро${N}"
+    echo -e "${GR}в /usr/local/bin/xray — ${b:-—}, $(_xray_file_kind). Уже убрали, а ядро прежнее — Restart ноды в панели.${N}"
+}
+# Ядро из панели было до пересоздания контейнера: панель включит его снова, когда подключится к ноде и та
+# заново скачает ядро. Сколько это на настоящей панели — не мерили: ждём до 90 с, выходим сразу, как включила.
+_panel_core_wait() {
+    local i
+    _panel_core_on && return 0
+    echo -e "${GR}Жду, пока панель снова включит своё ядро (было до пересоздания контейнера), до 90 с...${N}"
+    for i in {1..30}; do
+        sleep 3
+        _panel_core_on && return 0
+    done
+    return 1
+}
+_panel_core_late() {
+    echo -e "${Y}Панель за 90 с не включила своё ядро снова. Если в панели оно по-прежнему задано — включится, когда${N}"
+    echo -e "${Y}панель подключится к ноде. Проверьте через минуту: nodectl status.${N}"
 }
 # Единый блок томов в docker-compose.yml (маркер ${VOL_MARK}): пункты добавляются и убираются
 # по одному, старый блок xray (xraybegin/xrayend) переносится в него автоматически.
@@ -1029,6 +1204,10 @@ _xray_mount_src() {
     return 0
 }
 _xray_fver() { [[ -x "$1" ]] && "$1" version 2>/dev/null | head -1 | awk '{print $2}'; }
+_xray_file_kind() {   # чьё ядро в /usr/local/bin/xray
+    local s; s=$(_xray_mount_src)
+    if [[ -z "$s" ]]; then echo "из образа"; elif [[ "$s" == "$XRAY_BIN" ]]; then echo "своё из nodectl"; else echo "из ${s}"; fi
+}
 _xray_custom_on() { [[ -n "$(_xray_mount_src)" ]]; }
 _xray_own_on() { grep -q -- "- ${XRAY_BIN}:/usr/local/bin/xray" "$NODE_COMPOSE" 2>/dev/null; }
 _xray_add_mount() { _compose_mount add "${XRAY_BIN}:/usr/local/bin/xray"; }
@@ -1149,9 +1328,12 @@ menu_node_logs() {
 
 xray_status() {
     [[ -f "$NODE_COMPOSE" ]] || { echo -e "${R}Нода не установлена.${N}"; return 1; }
-    echo -e "  Версия Xray в контейнере: ${C}$(_xray_cver)${N}"
-    if _xray_custom_on; then
-        echo -e "  Режим: ${Y}кастомная версия${N} (${XRAY_BIN})"
+    local v; v=$(_xray_cver)
+    echo -e "  Версия Xray в контейнере: ${C}${v:-—}${N}"
+    if _panel_core_on; then
+        echo -e "  Режим: ${Y}ядро из панели Remnawave${N} (Профили → профиль ноды → geodata → core)"
+    elif _xray_custom_on; then
+        echo -e "  Режим: ${Y}кастомная версия${N} ($(_xray_mount_src))"
     else
         echo -e "  Режим: ${G}по умолчанию (из образа remnawave/node)${N}"
     fi
@@ -1174,6 +1356,10 @@ xray_install_version() {
     local ver="$1"
     [[ -f "$NODE_COMPOSE" ]] || { echo -e "${R}Нода не установлена.${N}"; return 1; }
     command -v python3 >/dev/null 2>&1 || { echo -e "${R}Нужен python3.${N}"; return 1; }
+    if _panel_core_on; then
+        _panel_core_hint
+        echo -e "${R}Своё ядро nodectl сейчас не заработает — ничего не менял.${N}"; return 1
+    fi
     local arch; arch=$(_xray_arch)
     [[ -n "$arch" ]] || { echo -e "${R}Архитектура $(uname -m) не поддерживается.${N}"; return 1; }
     command -v unzip >/dev/null 2>&1 || apt-get install -y -qq unzip >/dev/null 2>&1 || true
@@ -1222,7 +1408,10 @@ xray_install_version() {
     fi
     rm -rf "$tmp"
     local cv; cv=$(_xray_cver_wait)
-    if [[ "$cv" == "$nv" ]]; then
+    if _panel_core_on; then
+        _panel_core_hint
+        echo -e "${R}Своё ядро ${nv} в контейнере на месте, но нода его не запускает.${N}"; return 1
+    elif [[ "$cv" == "$nv" ]]; then
         echo -e "${G}Готово. Версия Xray в контейнере: ${cv}.${N}"
     elif [[ -n "$cv" ]]; then
         echo -e "${R}В контейнере Xray ${cv}, а положено ${nv} — ядро не подхватилось (см. nodectl logs).${N}"; return 1
@@ -1233,8 +1422,11 @@ xray_install_version() {
 
 xray_revert() {
     [[ -f "$NODE_COMPOSE" ]] || { echo -e "${R}Нода не установлена.${N}"; return 1; }
-    local src bak rb rc; src=$(_xray_mount_src)
-    if [[ -z "$src" ]]; then echo -e "${Y}Уже используется встроенная версия.${N}"; return; fi
+    local src bak rb rc pc=""; src=$(_xray_mount_src); _panel_core_on && pc=1
+    if [[ -z "$src" ]]; then
+        if [[ -n "$pc" ]]; then _panel_core_hint; else echo -e "${Y}Уже используется встроенная версия.${N}"; fi
+        return
+    fi
     if [[ "$src" != "$XRAY_BIN" && ! -f "${src}.orig" ]]; then
         echo -e "${Y}Ядро подключено не nodectl, а из ${src} (так ноду настроил другой скрипт), и nodectl его не менял.${N}"
         echo -e "${GR}Перейти на встроенное: уберите строку с ${src} из ${NODE_COMPOSE}, затем cd /opt/remnanode && docker compose up -d${N}"
@@ -1256,10 +1448,20 @@ xray_revert() {
     rm -f "$rb"
     if [[ "$src" == "$XRAY_BIN" ]]; then
         rm -f "$XRAY_BIN"
+        if [[ -n "$pc" ]]; then
+            echo -e "${G}Своё ядро nodectl убрано — в /usr/local/bin/xray снова ядро из образа.${N}"
+            if _panel_core_wait; then _panel_core_hint; else _panel_core_late; fi
+            return 0
+        fi
         echo -e "${G}Возврат к встроенной. Версия Xray: $(_xray_cver_wait).${N}"
         echo -e "${GR}Теперь после «nodectl update» будет ядро из нового образа ноды.${N}"
     else
         rm -f "${src}.orig"
+        if [[ -n "$pc" ]]; then
+            echo -e "${G}Вернул ядро, которое стояло до nodectl.${N}"
+            if _panel_core_wait; then _panel_core_hint; else _panel_core_late; fi
+            return 0
+        fi
         echo -e "${G}Вернул ядро, которое стояло до nodectl. Версия Xray: $(_xray_cver_wait).${N}"
     fi
 }
@@ -1267,14 +1469,16 @@ xray_revert() {
 menu_xray() {
     [[ -f "$NODE_COMPOSE" ]] || { echo -e "${R}Нода не установлена.${N}"; pause; return 1; }
     command -v python3 >/dev/null 2>&1 || { echo -e "${R}Нужен python3.${N}"; pause; return 1; }
-    local mode="stable" versions=() a i v mv arch cver cmode src fver cerr
+    local mode="stable" versions=() a i v mv arch cver cmode src fver cerr pc bv
     mapfile -t versions < <(_xray_list "$mode")
     while true; do
         clear
         arch=$(_xray_arch); [[ -n "$arch" ]] || arch="?"
         cver=$(_xray_cver); [[ -n "$cver" ]] || cver="—"
-        src=$(_xray_mount_src); fver=""
-        if [[ -z "$src" ]]; then cmode="${G}⚪ встроенная (из образа)${N}"
+        src=$(_xray_mount_src); fver=""; pc=""; _panel_core_on && pc=1
+        bv=""; [[ -z "$pc" && "$cver" != "—" ]] && bv=$(_xray_bver)
+        if [[ -n "$pc" ]]; then cmode="${Y}🟣 из панели Remnawave${N}"
+        elif [[ -z "$src" ]]; then cmode="${G}⚪ встроенная (из образа)${N}"
         elif [[ "$src" == "$XRAY_BIN" ]]; then cmode="${Y}🟢 своя версия (nodectl)${N}"; fver=$(_xray_fver "$src")
         else cmode="${Y}🟢 своя версия из ${src}${N} ${GR}(подключил другой скрипт)${N}"; fver=$(_xray_fver "$src"); fi
         cerr=$(cd /opt/remnanode && docker compose config -q 2>&1 | head -1)
@@ -1284,8 +1488,14 @@ menu_xray() {
         echo -e "     Версия Xray:   ${cver}"
         echo -e "     Архитектура:   ${arch}"
         echo -e "     Режим ядра:    ${cmode}"
-        if [[ -n "$fver" && "$cver" != "—" && "$fver" != "$cver" ]]; then
+        if [[ -n "$pc" ]]; then
+            echo -e "     ${Y}⚠ Пока в панели задано своё ядро, nodectl ядро не сменит: ядро в /usr/local/bin/xray ($(_xray_bver), $(_xray_file_kind)) нода не запускает.${N}"
+            echo -e "       ${GR}Убрать: в панели, Профили → профиль ноды → geodata → core, сохранить — нода вернётся на него сама.${N}"
+        elif [[ -n "$fver" && "$cver" != "—" && "$fver" != "$cver" ]]; then
             echo -e "     ${Y}⚠ В файле ядра ${fver}, а в контейнере ${cver}: контейнер не пересоздан после смены ядра.${N}"
+        elif [[ -n "$bv" && "$bv" != "$cver" ]]; then
+            # Ядро подменили не nodectl и не так, как панель (другой путь у новой ноды, том на rw-core и т. п.)
+            echo -e "     ${Y}⚠ Нода запускает ядро ${cver}, а в /usr/local/bin/xray — ${bv}: ядро подменено не через nodectl.${N}"
         fi
         if [[ -n "$cerr" ]]; then
             echo -e "     ${R}⚠ Docker не принимает docker-compose.yml — ноду сейчас не пересоздать:${N}"
@@ -1339,6 +1549,127 @@ menu_xray() {
     done
 }
 
+#-------------------------------------------------------------------------------
+# Установка ноды из меню — пункт есть, только пока ноды нет. Тот же шаг, что «Установка Remnanode»
+# в установщике: Docker, docker-compose.yml того же вида, логи в файлы по желанию; плюс порт ноды
+# в UFW и в зарезервированных портах. Закалку, SSH и остальной firewall не трогает.
+#-------------------------------------------------------------------------------
+DEFAULT_NODE_PORT="2420"
+BOOST_CONF="/etc/sysctl.d/99-$(tok boost).conf"
+# Нода есть — тем же признакам, что у установщика: её compose, контейнер remnanode* или команда remnanode.
+_node_installed() {
+    [[ -f "$NODE_COMPOSE" ]] && return 0
+    command -v remnanode >/dev/null 2>&1 && return 0
+    command -v docker >/dev/null 2>&1 && timeout 5 docker ps -a --format '{{.Names}}' 2>/dev/null | grep -q '^remnanode'
+}
+_no() { case "${1:-}" in n|N|no|NO|н|Н|нет|Нет|НЕТ) return 0 ;; *) return 1 ;; esac; }
+
+node_install() {
+    if _node_installed; then echo -e "${Y}Нода уже установлена.${N}"; return 0; fi
+    local key port dport oldp ver a logs=1 out w=0 lb=""
+    echo -e "${C}Установка ноды Remnawave${N} ${GR}(закалка, SSH и firewall не меняются)${N}"
+    echo ""
+    echo -e "${GR}Секретный ключ ноды: Панель → Nodes → Add Node → Secret Key${N}"
+    # -e (readline): без него терминал режет вставленную строку на 4095 символах, а ключ бывает длиннее.
+    read -erp "  Секретный ключ ноды: " key || return 1
+    key="${key%\"}"; key="${key#\"}"   # панель показывает ключ и в кавычках
+    [[ -n "$key" ]] || { echo -e "${Y}Ключ не введён — ничего не менял.${N}"; return 1; }
+    oldp=$(_syn_port); dport="$oldp"; [[ "$dport" =~ ^[0-9]+$ ]] || dport="$DEFAULT_NODE_PORT"
+    read -rp "  Порт ноды [${dport}]: " port || return 1
+    port="${port:-$dport}"
+    if ! [[ "$port" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
+        echo -e "${R}Некорректный порт: ${port} (нужно 1–65535).${N}"; return 1
+    fi
+    echo -e "  Версия ноды (как у панели Remnawave): ${C}1${N}) latest — панель 3 и выше; ${C}2${N}) 2.8.0 — панель до 3"
+    read -rp "  Выберите (1/2) [1]: " a || return 1
+    case "${a:-1}" in 2|2.8|2.8.0) ver="2.8.0" ;; *) ver="latest" ;; esac
+    read -rp "  Логи Xray в файлы ${LOG_DIR} с ротацией (50 МБ × 5)? [Y/n]: " a || return 1
+    _no "$a" && logs=0
+    echo ""
+    echo -e "  Порт ${C}${port}${N}, образ ${C}remnawave/node:${ver}${N}, логи: $([[ $logs -eq 1 ]] && echo "файлы + ротация" || echo "в контейнере")"
+    read -rp "  Устанавливаю? [Y/n]: " a || return 1
+    _no "$a" && { echo "Отменено."; return 0; }
+
+    if ! command -v docker >/dev/null 2>&1; then
+        echo -e "${C}Устанавливаю Docker (get.docker.com, может занять пару минут)...${N}"
+        curl -fsSL https://get.docker.com -o /tmp/_getdocker.sh 2>/dev/null && sh /tmp/_getdocker.sh >/dev/null 2>&1
+        rm -f /tmp/_getdocker.sh
+        command -v docker >/dev/null 2>&1 || { echo -e "${R}Docker не установился.${N}"; return 1; }
+    fi
+    # Лимит дескрипторов Docker — как в установщике; без него нода упрётся в лимит под нагрузкой.
+    # Docker перезапускается, только если лимита ещё не было.
+    if [[ ! -f /etc/systemd/system/docker.service.d/override.conf ]]; then
+        mkdir -p /etc/systemd/system/docker.service.d
+        printf '[Service]\nLimitNOFILE=1048576\nLimitNPROC=1048576\n' > /etc/systemd/system/docker.service.d/override.conf
+        systemctl daemon-reload 2>/dev/null || true
+        systemctl restart docker >/dev/null 2>&1 || true
+    fi
+    systemctl enable --now docker >/dev/null 2>&1 || true
+    docker info >/dev/null 2>&1 || { echo -e "${R}Docker установлен, но не запущен (systemctl status docker).${N}"; return 1; }
+
+    # docker-compose.yml — тот же, что пишет установщик; том логов — тем же блоком, что пункт «l».
+    mkdir -p /opt/remnanode
+    if [[ $logs -eq 1 ]]; then
+        lb=$(printf '    # %s-volbegin\n    volumes:\n      - %s\n    # %s-volend\n' "$VOL_MARK" "$LOG_MOUNT" "$VOL_MARK")$'\n'
+        mkdir -p "$LOG_DIR" && chmod 0755 "$LOG_DIR"
+    fi
+    cat > "$NODE_COMPOSE" <<COMPOSE
+services:
+  remnanode:
+    image: remnawave/node:${ver}
+    container_name: remnanode
+    hostname: remnanode
+    network_mode: host
+    restart: always
+    cap_add:
+      - NET_ADMIN
+    ulimits:
+      nofile:
+        soft: 1048576
+        hard: 1048576
+    logging:
+      driver: json-file
+      options:
+        max-size: "30m"
+        max-file: "5"
+${lb}    environment:
+      - NODE_PORT=${port}
+      - SECRET_KEY="${key}"
+COMPOSE
+    chmod 0600 "$NODE_COMPOSE"
+    echo -e "${C}Поднимаю контейнер ноды (скачивание образа — до пары минут)...${N}"
+    if ! out=$(cd /opt/remnanode && docker compose up -d 2>&1); then
+        echo -e "${R}Нода не поднялась:${N}"; printf '%s\n' "$out" | tail -8
+        ( cd /opt/remnanode && docker compose down ) >/dev/null 2>&1 || true
+        rm -rf /opt/remnanode
+        echo -e "${GR}Ничего не оставил — можно повторить установку.${N}"; return 1
+    fi
+    while (( w < 120 )); do
+        docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^remnanode$' && break
+        sleep 3; w=$((w + 3))
+    done
+    if [[ $logs -eq 1 ]] && ! _logs_write_rotate; then
+        echo -e "${Y}⚠${N} logrotate не установился — логи будут расти без ротации."
+    fi
+    echo "$port" > "$NODE_PORT_FILE"; chmod 0600 "$NODE_PORT_FILE"
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+        ufw allow "${port}/tcp" comment 'app' >/dev/null 2>&1 && echo -e "${G}✓${N} Порт ${port}/tcp открыт в UFW."
+    fi
+    # Порт ноды — вне диапазона исходящих портов (как в установщике), иначе исходящее соединение может его занять.
+    if [[ -f "$BOOST_CONF" ]] && ! grep -qE "^net\.ipv4\.ip_local_reserved_ports = (.*,)?${port}(,.*)?$" "$BOOST_CONF"; then
+        sed -i -E "s/^(net\.ipv4\.ip_local_reserved_ports = .+)$/\1,${port}/" "$BOOST_CONF" && sysctl -p "$BOOST_CONF" >/dev/null 2>&1 || true
+    fi
+    if _syn_enabled && [[ -n "$oldp" && "$oldp" != "$port" ]]; then
+        echo -e "${Y}⚠ SYNPROXY защищает прежний порт ${oldp}: выключите и включите его заново (пункт 5).${N}"
+    fi
+    if docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^remnanode$'; then
+        echo -e "${G}Нода установлена:${N} remnawave/node:${ver}, порт ${port}."
+        echo -e "${GR}В панели нода станет онлайн, когда подключится (Nodes).${N}"
+    else
+        echo -e "${Y}Контейнер remnanode не запустился за ${w} с — логи: nodectl logs${N}"; return 1
+    fi
+}
+
 node_restart() {
     [[ -f /opt/remnanode/docker-compose.yml ]] || { echo -e "${R}Нода не установлена (/opt/remnanode).${N}"; return 1; }
     echo -e "${C}Перезапускаю ноду...${N}"
@@ -1351,9 +1682,15 @@ node_restart() {
 
 node_update() {
     [[ -f /opt/remnanode/docker-compose.yml ]] || { echo -e "${R}Нода не установлена (/opt/remnanode).${N}"; return 1; }
+    local pc=""; _panel_core_on && pc=1
     echo -e "${C}Обновляю образ ноды (тег из docker-compose.yml)...${N}"
     if ( cd /opt/remnanode && docker compose pull && docker compose up -d ) >/dev/null 2>&1; then
         echo -e "${G}Готово.${N} Тег latest → нода обновлена до свежей; фиксированная версия (напр. 2.8.0) → осталась на ней."
+        if [[ -n "$pc" ]]; then
+            if _panel_core_wait; then _panel_core_hint; else _panel_core_late; fi
+        else
+            _xray_cver_wait >/dev/null; xray_status
+        fi
     else
         echo -e "${R}Обновление не удалось (см. cd /opt/remnanode && docker compose logs).${N}"
     fi
@@ -1423,21 +1760,24 @@ U
 }
 
 main_menu() {
-    local psi_c ss_c warp_c ch geo_b ipv6_b icmp_b psi_b ss_b warp_b xray_b logs_b
+    local psi_c ss_c warp_c zap_c ch geo_b ipv6_b icmp_b psi_b ss_b warp_b zap_b xray_b logs_b node_in
     while true; do
         clear
         # Psiphon / Selfsteal: цвет пункта + метка справа.
         if command -v vps-psiphon >/dev/null 2>&1; then psi_c="$G"; psi_b="${G}(установлено)${N}"; else psi_c="$R"; psi_b="${R}(не установлено)${N}"; fi
         if command -v selfsteal   >/dev/null 2>&1; then ss_c="$G";  ss_b="${G}(установлено)${N}";  else ss_c="$R";  ss_b="${R}(не установлено)${N}"; fi
         if _warp_installed; then warp_c="$G"; warp_b="${G}(установлено)${N}"; else warp_c="$R"; warp_b="${R}(не установлено)${N}"; fi
+        if _zapret_installed; then zap_c="$G"; zap_b="${G}(установлено)${N}"; else zap_c="$R"; zap_b="${R}(не установлено)${N}"; fi
         # Геоблок.
         if ipset list "$GEO_SET" -terse &>/dev/null; then geo_b="${G}✅ включён${N}"; else geo_b="${GR}⚪ выключен${N}"; fi
         # IPv6: ✅ если включён, ❌ если отключён.
         if sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null | grep -q 1; then ipv6_b="${R}❌ отключён${N}"; else ipv6_b="${G}✅ включён${N}"; fi
         # ICMP: ✅ если пинг разрешён, ❌ если ограничен.
         if grep -q 'icmp-type echo-request -j DROP' "$BEFORE_RULES" 2>/dev/null; then icmp_b="${R}❌ ограничен${N}"; else icmp_b="${G}✅ разрешён${N}"; fi
-        # Xray-core: из образа / вручную / нет ноды.
+        node_in=1; _node_installed || node_in=0
+        # Xray-core: из панели / вручную / из образа / нет ноды.
         if [[ ! -f "$NODE_COMPOSE" ]]; then xray_b="${GR}(нет ноды)${N}"
+        elif _panel_core_on; then xray_b="${Y}(из панели)${N}"
         elif _xray_custom_on; then xray_b="${Y}(вручную)${N}"
         else xray_b="${G}(из образа)${N}"; fi
         # Логи ноды: файлы с ротацией / внутри контейнера.
@@ -1462,8 +1802,10 @@ main_menu() {
         echo -e "  7) ${psi_c}🌀 Psiphon (обход RU-метки, для Gemini)${N}   ${psi_b}"
         echo -e "  8) ${ss_c}🎭 Selfsteal (маскировка Reality)${N}   ${ss_b}"
         echo -e "  w) ${warp_c}☁️  WARP Native (выход через Cloudflare WARP)${N}   ${warp_b}"
+        echo -e "  z) ${zap_c}🛡️  zapret2 (обход замедления YouTube, zator)${N}   ${zap_b}"
         echo ""
         echo -e "${GR}──── 🖥️  Нода ────${N}"
+        [[ $node_in -eq 0 ]] && echo -e "  a) ${G}➕ Установить ноду${N}"
         echo -e "  9) 🧬 Xray-core (своя версия / дефолт)   ${xray_b}"
         echo -e "  l) 📝 Логи ноды (файлы + ротация)   ${logs_b}"
         echo -e "  r) 🔄 Перезапустить ноду"
@@ -1486,7 +1828,9 @@ main_menu() {
             7) menu_psiphon ;;
             8) menu_selfsteal ;;
             w|W) menu_warp ;;
+            z|Z) menu_zapret ;;
             9) menu_xray ;;
+            a|A) if [[ $node_in -eq 0 ]]; then node_install; pause; else echo -e "${Y}Неверный выбор.${N}"; sleep 1; fi ;;
             l|L) menu_node_logs ;;
             r|R) node_restart; pause ;;
             n|N) node_update; pause ;;
@@ -2477,5 +2821,5 @@ echo -e "  Статус Fail2Ban:   ${CYAN}fail2ban-client status sshd${RESET}"
 echo -e "  Congestion/qdisc:  ${CYAN}sysctl net.ipv4.tcp_congestion_control net.core.default_qdisc${RESET}"
 echo -e "${YELLOW}========================================${RESET}"
 echo ""
-info "Маскировка Reality (Selfsteal), Psiphon, WARP и прочее — через команду: nodectl"
+info "Маскировка Reality (Selfsteal), Psiphon, WARP, zapret2 и прочее — через команду: nodectl"
 echo ""
