@@ -264,7 +264,7 @@ toggle_ipv6() {
         echo -e "${G}IPv6 включён и фаерволится UFW.${N} (для полного эффекта может понадобиться перезагрузка)"
     else
         # Не отключаем IPv6, если у сервера нет глобального IPv4 — иначе оборвём SSH.
-        if ! ip -4 addr show scope global 2>/dev/null | grep -q "inet "; then
+        if ! ip -4 addr show scope global 2>/dev/null | grep "inet " >/dev/null; then
             echo -e "${R}У сервера нет глобального IPv4 — отключение IPv6 оборвёт доступ по SSH. Отменено.${N}"
             return
         fi
@@ -540,7 +540,7 @@ synproxy_enable() {
     _syn_apply "$port"
     if ufw reload >/dev/null 2>&1; then
         rm -f "$bak"
-        if iptables -t raw -S 2>/dev/null | grep -q -- "--dport ${port} .*NOTRACK"; then
+        if iptables -t raw -S 2>/dev/null | grep -- "--dport ${port} .*NOTRACK" >/dev/null; then
             echo -e "${G}SYNPROXY включён на порту ${port}.${N}"
         else
             echo -e "${Y}Правила записаны, но raw-notrack не виден в iptables — возможно, UFW не загрузил таблицу *raw. SYNPROXY может быть неактивен (проверьте: iptables -t raw -S).${N}"
@@ -1826,7 +1826,7 @@ COMPOSE
         echo -e "${Y}⚠${N} logrotate не установился — логи будут расти без ротации."
     fi
     echo "$port" > "$NODE_PORT_FILE"; chmod 0600 "$NODE_PORT_FILE"
-    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+    if command -v ufw >/dev/null 2>&1 && _ufw_active; then
         ufw allow "${port}/tcp" comment 'app' >/dev/null 2>&1 && echo -e "${G}✓${N} Порт ${port}/tcp открыт в UFW."
     fi
     # Порт ноды — вне диапазона исходящих портов (как в установщике), иначе исходящее соединение может его занять.
@@ -1960,7 +1960,16 @@ _node_port() {
 _sni_on() { [[ "$(timeout 5 docker exec remnanode printenv SNI_VERIFICATION 2>/dev/null)" == "true" ]]; }
 _panel_only_on() { [[ -s "$PANEL_IPS_FILE" ]]; }
 # Xray запущен — значит, панель подключилась к ноде (сама нода после старта его не запускает).
-_xray_running() { timeout 5 docker exec remnanode sh -c 'cat /proc/[0-9]*/comm 2>/dev/null' 2>/dev/null | grep -qxE 'rw-core|xray'; }
+# Список процессов сначала целиком в переменную: в цепочке «… | grep -q» при pipefail проверка врала «не запущен» —
+# grep выходит на первой находке, и левая часть падает от SIGPIPE, или cat не дочитал процесс, успевший завершиться.
+_xray_running() {
+    local p
+    p=$(timeout 5 docker top remnanode -o comm 2>/dev/null)
+    [[ -n "$p" ]] || p=$(timeout 5 docker exec remnanode sh -c 'cat /proc/[0-9]*/comm 2>/dev/null; true' 2>/dev/null)
+    grep -qxE '[[:space:]]*(rw-core|xray)[[:space:]]*' <<<"$p"
+}
+_ufw_active() { local st; st=$(ufw status 2>/dev/null); [[ "$st" == *"Status: active"* ]]; }
+_node_running() { local n; n=$(docker ps --format '{{.Names}}' 2>/dev/null); grep -qx remnanode <<<"$n"; }
 _node_wait_panel() {   # секунд
     local i=0 max="${1:-120}"
     sleep 5
@@ -2042,7 +2051,7 @@ sni_toggle() {
     [[ -f "$NODE_COMPOSE" ]] || { echo -e "${R}Нода не установлена.${N}"; return 1; }
     command -v python3 >/dev/null 2>&1 || { echo -e "${R}Нужен python3.${N}"; return 1; }
     command -v openssl >/dev/null 2>&1 || { echo -e "${R}Нужен openssl (apt install openssl).${N}"; return 1; }
-    docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^remnanode$' || { echo -e "${R}Контейнер remnanode не запущен.${N}"; return 1; }
+    _node_running || { echo -e "${R}Контейнер remnanode не запущен.${N}"; return 1; }
     port=$(_node_port); [[ -n "$port" ]] || { echo -e "${R}Не знаю порт ноды.${N}"; return 1; }
     if [[ "$want" == "on" ]]; then
         if timeout 5 docker exec remnanode test -d /opt/app/dist && ! timeout 10 docker exec remnanode grep -rqs SNI_VERIFICATION /opt/app/dist; then
@@ -2115,7 +2124,7 @@ _panel_peer_ips() {   # порт
 panel_only_toggle() {
     local want="$1" port ips ip a ok=1
     [[ -f "$NODE_COMPOSE" ]] || { echo -e "${R}Нода не установлена.${N}"; return 1; }
-    command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active' || { echo -e "${R}UFW не включён — этот способ работает через него.${N}"; return 1; }
+    command -v ufw >/dev/null 2>&1 && _ufw_active || { echo -e "${R}UFW не включён — этот способ работает через него.${N}"; return 1; }
     port=$(_node_port); [[ -n "$port" ]] || { echo -e "${R}Не знаю порт ноды.${N}"; return 1; }
     if [[ "$want" == "off" ]]; then
         _panel_only_on || { echo -e "${Y}Порт и так открыт для всех.${N}"; return 0; }
