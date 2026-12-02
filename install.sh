@@ -143,6 +143,11 @@ SYN_SYSCTL="/etc/sysctl.d/99-$(tok synp).conf"
 # Кастомный Xray-core: бинарник на хосте монтируется поверх зашитого в образ.
 XRAY_BIN="/opt/remnanode/xray"
 XRAY_MARK="$(tok xray)"
+# Откуда меню берёт версии: официальный XTLS/Xray-core или свой репозиторий (файл — «владелец/имя»).
+XRAY_OFFICIAL="XTLS/Xray-core"
+XRAY_REPO_FILE="/etc/$(tok xrepo)"
+# Откуда поставлено своё ядро («репозиторий версия» или ссылка) — только для показа в меню.
+XRAY_SRC_FILE="/etc/$(tok xsrc)"
 NODE_COMPOSE="/opt/remnanode/docker-compose.yml"
 VOL_MARK="$(tok vol)"
 
@@ -157,7 +162,9 @@ pause() { echo ""; read -rp "$(echo -e "${GR}Enter — назад...${N}")" _ ||
 
 # Единый промпт выбора пункта (с пустой строкой-отступом сверху) и чистый заголовок экрана.
 PROMPT="$(echo -ne "\n${C}Выберите пункт меню:${N} ")"
-hdr() { clear; echo ""; echo -e "  ${C}$1${N}"; echo -e "  ${GR}────────────────────────────────${N}"; echo ""; }
+# hash -r: оболочка запоминает, где лежит каждая запущенная программа, и «command -v» потом отвечает по памяти —
+# после удаления Psiphon/Selfsteal пункт оставался «установлено» до перезапуска nodectl. Каждый экран — с чистой памятью.
+hdr() { hash -r; clear; echo ""; echo -e "  ${C}$1${N}"; echo -e "  ${GR}────────────────────────────────${N}"; echo ""; }
 
 show_status() {
     echo ""
@@ -1339,40 +1346,153 @@ xray_status() {
     fi
 }
 
-# Печатает список тегов Xray-core: аргумент stable|all
+_xray_repo() {
+    local r; r=$(head -n1 "$XRAY_REPO_FILE" 2>/dev/null)
+    if [[ "$r" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then echo "$r"; else echo "$XRAY_OFFICIAL"; fi
+}
+_xray_own_repo() { [[ "$(_xray_repo)" != "$XRAY_OFFICIAL" ]]; }
+
+# Запрос к API GitHub: печатает тело, код возврата — 0 / 4 (нет такого или закрытый) / 1 (сеть, лимит).
+_gh_api() {
+    local out code
+    out=$(curl -sSL --connect-timeout 10 --max-time 30 -H 'Accept: application/vnd.github+json' \
+        -w '\n%{http_code}' "https://api.github.com/$1" 2>/dev/null) || return 1
+    code=${out##*$'\n'}; out=${out%$'\n'*}
+    case "$code" in
+        200) printf '%s' "$out" ;;
+        404) return 4 ;;
+        *)   return 1 ;;
+    esac
+}
+
+# Печатает теги выпусков: аргумент stable|all. У своего репозитория — все выпуски (сборки форков часто
+# помечены pre-release), до 15 штук, новые сверху.
 _xray_list() {
-    local mode="$1" raw
-    raw=$(curl -fsSL "https://api.github.com/repos/XTLS/Xray-core/releases?per_page=30" 2>/dev/null) || return 1
+    local mode="$1" repo raw; repo=$(_xray_repo)
+    # 100, а не 30: бывали месяцы, когда XTLS выпускал подряд одни pre-release (октябрь 2026), и стабильные
+    # уходили за пределы короткого списка. Стабильных нет совсем — показываем все, а не пустое меню.
+    raw=$(_gh_api "repos/${repo}/releases?per_page=100") || return 1
     [[ -n "$raw" ]] || return 1
-    if [[ "$mode" == "stable" ]]; then
-        printf '%s' "$raw" | python3 -c 'import sys,json; [print(r["tag_name"]) for r in json.load(sys.stdin) if not r.get("prerelease")]' 2>/dev/null | head -8
+    if [[ "$repo" != "$XRAY_OFFICIAL" ]]; then
+        printf '%s' "$raw" | python3 -c 'import sys,json; [print(r["tag_name"]) for r in json.load(sys.stdin) if not r.get("draft")]' 2>/dev/null | head -15
+    elif [[ "$mode" == "stable" ]]; then
+        printf '%s' "$raw" | python3 -c '
+import sys, json
+rs = json.load(sys.stdin)
+stable = [r["tag_name"] for r in rs if not r.get("prerelease")]
+print("\n".join((stable or [r["tag_name"] for r in rs])[:8]))' 2>/dev/null
     else
         printf '%s' "$raw" | python3 -c 'import sys,json; [print(r["tag_name"]) for r in json.load(sys.stdin)]' 2>/dev/null | head -10
     fi
 }
 
-# Скачивает и монтирует конкретную версию Xray-core. Аргумент: тег (напр. v26.3.27)
+# Ссылка на файл ядра для этого сервера в выпуске своего репозитория: аргументы репозиторий, тег, архитектура.
+# Имена как у официальных сборок (Xray-linux-64.zip, Xray-linux-arm64-v8a.zip) или с amd64/x86_64/aarch64;
+# если в выпуске один файл (не контрольная сумма) — он.
+_xray_release_asset() {
+    local repo="$1" tag="$2" arch="$3" raw rc url
+    raw=$(_gh_api "repos/${repo}/releases/tags/${tag}"); rc=$?
+    if [[ $rc -eq 4 ]]; then echo -e "${R}В ${repo} нет выпуска ${tag}.${N}" >&2; return 1; fi
+    if [[ $rc -ne 0 ]]; then echo -e "${R}GitHub не ответил (сеть или лимит запросов — попробуйте через минуту).${N}" >&2; return 1; fi
+    url=$(printf '%s' "$raw" | python3 -c '
+import sys, json, re
+arch = sys.argv[1]
+keys = {"64": ["linux-64", "linux-amd64", "linux_amd64", "linux-x86_64", "linux_x86_64"],
+        "arm64-v8a": ["linux-arm64-v8a", "linux-arm64", "linux_arm64", "linux-aarch64", "linux_aarch64"],
+        "arm32-v7a": ["linux-arm32-v7a", "linux-armv7", "linux_armv7"]}.get(arch, [])
+assets = [a for a in json.load(sys.stdin).get("assets", [])
+          if not re.search(r"\.(dgst|sha\d*|sha\d*sum|md5|sig|asc|txt|json|deb|rpm|apk)$", a["name"], re.I)]
+def rank(a):
+    name = a["name"].lower()
+    return next((i for i, k in enumerate(keys) if k in name), None)
+found = sorted((rank(a), a["browser_download_url"]) for a in assets if rank(a) is not None)
+if found: print(found[0][1])
+elif len(assets) == 1: print(assets[0]["browser_download_url"])
+' "$arch" 2>/dev/null)
+    if [[ -z "$url" ]]; then
+        echo -e "${R}В выпуске ${tag} нет файла ядра для linux-${arch}. Файлы выпуска:${N}" >&2
+        printf '%s' "$raw" | python3 -c 'import sys,json; [print("   ", a["name"]) for a in json.load(sys.stdin).get("assets",[])]' >&2 2>/dev/null
+        return 1
+    fi
+    echo "$url"
+}
+
+# Скачивает ядро по ссылке и кладёт исполняемый файл в $2/xray. Понимает zip, tar(.gz/.xz) и голый файл.
+_xray_fetch() {
+    local url="$1" dir="$2" rc
+    echo -e "${C}Скачиваю ${url}${N}"
+    if ! curl -fL --retry 2 --connect-timeout 15 --max-time 300 -sS "$url" -o "$dir/dl"; then
+        echo -e "${R}Не скачалось (ссылка неверна, файл закрыт или нет сети).${N}"; return 1
+    fi
+    python3 - "$dir/dl" "$dir/xray" "$(uname -m)" <<'PYX'
+import sys, zipfile, tarfile, shutil, struct
+src, dst, machine = sys.argv[1], sys.argv[2], sys.argv[3]
+pick = lambda name: name.rsplit("/", 1)[-1].lower() == "xray"
+if zipfile.is_zipfile(src):
+    z = zipfile.ZipFile(src)
+    names = [n for n in z.namelist() if pick(n)]
+    if not names: sys.exit(3)
+    with z.open(names[0]) as i, open(dst, "wb") as o: shutil.copyfileobj(i, o)
+elif tarfile.is_tarfile(src):
+    t = tarfile.open(src)
+    files = [m for m in t.getmembers() if m.isfile() and pick(m.name)]
+    if not files: sys.exit(3)
+    with t.extractfile(files[0]) as i, open(dst, "wb") as o: shutil.copyfileobj(i, o)
+else:
+    with open(src, "rb") as i:
+        if i.read(4) != b"\x7fELF": sys.exit(4)
+    shutil.copyfile(src, dst)
+# Сборка под другой процессор: проверяем по заголовку ELF, а не запуском — эмуляция (binfmt) запустила бы и чужую.
+with open(dst, "rb") as f:
+    head = f.read(20)
+if head[:4] != b"\x7fELF" or len(head) < 20: sys.exit(4)
+want = {"x86_64": 0x3E, "amd64": 0x3E, "aarch64": 0xB7, "arm64": 0xB7}.get(machine, 0x28 if machine.startswith("armv") else None)
+got = struct.unpack("<H" if head[5] == 1 else ">H", head[18:20])[0]
+if want is not None and got != want: sys.exit(5)
+PYX
+    rc=$?
+    rm -f "$dir/dl"
+    case "$rc" in
+        0) return 0 ;;
+        3) echo -e "${R}В архиве нет файла xray.${N}" ;;
+        4) echo -e "${R}По ссылке не архив и не программа (возможно, это страница, а не прямая ссылка на файл).${N}" ;;
+        5) echo -e "${R}Это сборка под другой процессор — серверу нужна linux-$(_xray_arch) ($(uname -m)).${N}" ;;
+        *) echo -e "${R}Не удалось распаковать скачанный файл.${N}" ;;
+    esac
+    return 1
+}
+
+# Ставит версию из выбранного в меню репозитория. Аргумент: тег (напр. v26.3.27).
 xray_install_version() {
-    local ver="$1"
+    local ver="$1" repo arch url; repo=$(_xray_repo)
+    [[ "$ver" =~ ^[A-Za-z0-9._+-]+$ ]] || { echo -e "${R}Некорректная версия: ${ver}${N}"; return 1; }
+    arch=$(_xray_arch)
+    [[ -n "$arch" ]] || { echo -e "${R}Архитектура $(uname -m) не поддерживается.${N}"; return 1; }
+    command -v python3 >/dev/null 2>&1 || { echo -e "${R}Нужен python3.${N}"; return 1; }
+    if [[ "$repo" == "$XRAY_OFFICIAL" ]]; then
+        url="https://github.com/XTLS/Xray-core/releases/download/${ver}/Xray-linux-${arch}.zip"
+    else
+        url=$(_xray_release_asset "$repo" "$ver" "$arch") || return 1
+    fi
+    xray_install_url "$url" "${repo} ${ver}"
+}
+
+# Ставит ядро по прямой ссылке на файл (архив или сам xray). Аргументы: ссылка, подпись источника для меню.
+xray_install_url() {
+    local url="$1" label="${2:-$1}"
     [[ -f "$NODE_COMPOSE" ]] || { echo -e "${R}Нода не установлена.${N}"; return 1; }
     command -v python3 >/dev/null 2>&1 || { echo -e "${R}Нужен python3.${N}"; return 1; }
     if _panel_core_on; then
         _panel_core_hint
         echo -e "${R}Своё ядро nodectl сейчас не заработает — ничего не менял.${N}"; return 1
     fi
-    local arch; arch=$(_xray_arch)
-    [[ -n "$arch" ]] || { echo -e "${R}Архитектура $(uname -m) не поддерживается.${N}"; return 1; }
-    command -v unzip >/dev/null 2>&1 || apt-get install -y -qq unzip >/dev/null 2>&1 || true
-    if ! command -v unzip >/dev/null 2>&1; then echo -e "${R}Не найден unzip и не удалось его установить. Установите unzip и повторите.${N}"; return 1; fi
-    local url="https://github.com/XTLS/Xray-core/releases/download/${ver}/Xray-linux-${arch}.zip"
-    echo -e "${C}Скачиваю Xray-core ${ver} (${arch})...${N}"
     local tmp; tmp=$(mktemp -d)
-    if ! curl -fsSL "$url" -o "$tmp/x.zip"; then rm -rf "$tmp"; echo -e "${R}Не скачалось: $url${N}"; return 1; fi
-    if ! unzip -o "$tmp/x.zip" xray -d "$tmp" >/dev/null 2>&1; then rm -rf "$tmp"; echo -e "${R}В архиве нет бинарника xray (или архив повреждён).${N}"; return 1; fi
+    _xray_fetch "$url" "$tmp" || { rm -rf "$tmp"; return 1; }
     chmod +x "$tmp/xray"
     # Проверяем ядро до того, как что-то менять: запускается ли оно на этом сервере.
     local nv; nv=$(_xray_fver "$tmp/xray")
-    if [[ -z "$nv" ]]; then rm -rf "$tmp"; echo -e "${R}Скачанный xray не запускается на этом сервере.${N}"; return 1; fi
+    if [[ -z "$nv" ]]; then rm -rf "$tmp"; echo -e "${R}Скачанный xray не запускается на этом сервере (другая архитектура или не ядро Xray).${N}"; return 1; fi
+    echo -e "${GR}Ядро запускается: версия ${nv}.${N}"
 
     # Куда класть: если ядро уже подключено из файла другого скрипта — в этот же файл
     # (второй том на тот же путь Docker не примет), иначе — свой ${XRAY_BIN} и том на него.
@@ -1407,6 +1527,7 @@ xray_install_version() {
         echo -e "${GR}Ядро тоже возвращено прежнее.${N}"; return 1
     fi
     rm -rf "$tmp"
+    printf '%s\n' "$label" > "$XRAY_SRC_FILE"
     local cv; cv=$(_xray_cver_wait)
     if _panel_core_on; then
         _panel_core_hint
@@ -1445,7 +1566,7 @@ xray_revert() {
     echo -e "${C}Пересоздаю контейнер...${N}"
     _node_recreate; rc=$?
     if [[ $rc -ne 0 ]]; then _node_restore "$rb" "$rc"; rm -f "$rb"; return 1; fi
-    rm -f "$rb"
+    rm -f "$rb" "$XRAY_SRC_FILE"
     if [[ "$src" == "$XRAY_BIN" ]]; then
         rm -f "$XRAY_BIN"
         if [[ -n "$pc" ]]; then
@@ -1466,10 +1587,45 @@ xray_revert() {
     fi
 }
 
+# Ссылка от пользователя. Репозиторий GitHub (https://github.com/владелец/имя или «владелец/имя») — его выпуски
+# становятся списком версий в меню, ссылка на выпуск (…/releases/tag/v1) — к тому же сразу ставится эта версия.
+# Любая другая https-ссылка — прямая ссылка на файл ядра (zip, tar.gz или сам xray).
+xray_from_link() {
+    local link="$1" s repo="" tag="" raw rc n
+    s=${link%%[?#]*}; s=${s%/}; s=${s%.git}
+    if [[ "$s" =~ ^(https?://)?(www\.)?github\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)(/releases(/latest|/tag/([A-Za-z0-9._+-]+))?)?$ ]]; then
+        repo="${BASH_REMATCH[3]}/${BASH_REMATCH[4]}"; tag="${BASH_REMATCH[7]}"
+    elif [[ "$s" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+        repo="$s"
+    elif [[ "$link" =~ ^https?://[^[:space:]]+$ ]]; then
+        xray_install_url "$link" "$link"; return
+    else
+        echo -e "${R}Не похоже на ссылку: нужна https://… на файл ядра или репозиторий GitHub.${N}"; return 1
+    fi
+    raw=$(_gh_api "repos/${repo}/releases?per_page=30"); rc=$?
+    if [[ $rc -eq 4 ]]; then
+        echo -e "${R}Репозиторий ${repo} не найден или закрытый.${N} ${GR}Версии nodectl видит только у открытого репозитория; для закрытого дайте прямую ссылку на файл.${N}"; return 1
+    fi
+    [[ $rc -eq 0 ]] || { echo -e "${R}GitHub не ответил (сеть или лимит запросов — попробуйте через минуту).${N}"; return 1; }
+    n=$(printf '%s' "$raw" | python3 -c 'import sys,json; print(len([r for r in json.load(sys.stdin) if not r.get("draft")]))' 2>/dev/null)
+    if [[ "${n:-0}" -eq 0 ]]; then
+        echo -e "${Y}В ${repo} пока нет выпусков (Releases) — показывать нечего.${N} ${GR}Опубликуйте выпуск с файлами сборки (например Xray-linux-64.zip) и повторите.${N}"; return 1
+    fi
+    if [[ "${repo,,}" == "${XRAY_OFFICIAL,,}" ]]; then
+        rm -f "$XRAY_REPO_FILE"; echo -e "${G}Список версий — снова официальный ${XRAY_OFFICIAL}.${N}"
+    else
+        printf '%s\n' "$repo" > "$XRAY_REPO_FILE"
+        echo -e "${G}Список версий теперь из ${repo}${N} (выпусков: ${n}). Вернуть официальные — пункт «o»."
+    fi
+    [[ -n "$tag" ]] || return 0
+    echo ""
+    xray_install_version "$tag"
+}
+
 menu_xray() {
     [[ -f "$NODE_COMPOSE" ]] || { echo -e "${R}Нода не установлена.${N}"; pause; return 1; }
     command -v python3 >/dev/null 2>&1 || { echo -e "${R}Нужен python3.${N}"; pause; return 1; }
-    local mode="stable" versions=() a i v mv arch cver cmode src fver cerr pc bv
+    local mode="stable" versions=() a i v mv lk arch cver cmode src fver cerr pc bv repo own label
     mapfile -t versions < <(_xray_list "$mode")
     while true; do
         clear
@@ -1482,12 +1638,15 @@ menu_xray() {
         elif [[ "$src" == "$XRAY_BIN" ]]; then cmode="${Y}🟢 своя версия (nodectl)${N}"; fver=$(_xray_fver "$src")
         else cmode="${Y}🟢 своя версия из ${src}${N} ${GR}(подключил другой скрипт)${N}"; fver=$(_xray_fver "$src"); fi
         cerr=$(cd /opt/remnanode && docker compose config -q 2>&1 | head -1)
+        repo=$(_xray_repo); own=""; [[ "$repo" != "$XRAY_OFFICIAL" ]] && own=1
+        label=""; [[ -n "$src" ]] && label=$(head -n1 "$XRAY_SRC_FILE" 2>/dev/null)
         echo -e "${C}══════════════ Xray-core ══════════════${N}"
         echo ""
         echo -e "  ${C}🌐 Текущее состояние${N}"
         echo -e "     Версия Xray:   ${cver}"
         echo -e "     Архитектура:   ${arch}"
         echo -e "     Режим ядра:    ${cmode}"
+        [[ -n "$label" ]] && echo -e "     Откуда:        ${label}"
         if [[ -n "$pc" ]]; then
             echo -e "     ${Y}⚠ Пока в панели задано своё ядро, nodectl ядро не сменит: ядро в /usr/local/bin/xray ($(_xray_bver), $(_xray_file_kind)) нода не запускает.${N}"
             echo -e "       ${GR}Убрать: в панели, Профили → профиль ноды → geodata → core, сохранить — нода вернётся на него сама.${N}"
@@ -1502,15 +1661,17 @@ menu_xray() {
             echo -e "       ${GR}${cerr}${N}"
         fi
         echo ""
-        if [[ "$mode" == "stable" ]]; then
+        if [[ -n "$own" ]]; then
+            echo -e "  ${C}🎯 Показ релизов:${N} ${Y}свой репозиторий ${repo}${N} ${GR}(все выпуски)${N}"
+        elif [[ "$mode" == "stable" ]]; then
             echo -e "  ${C}🎯 Показ релизов:${N} ${G}только стабильные${N}"
         else
             echo -e "  ${C}🎯 Показ релизов:${N} ${Y}все (включая pre-release)${N}"
         fi
         echo ""
-        echo -e "  ${C}🚀 Доступные версии:${N}"
+        echo -e "  ${C}🚀 Доступные версии (${repo}):${N}"
         if [[ ${#versions[@]} -eq 0 ]]; then
-            echo -e "     ${R}список не получен (сеть?) — можно ввести вручную (m)${N}"
+            echo -e "     ${R}список не получен (сеть, лимит GitHub или нет выпусков) — можно ввести вручную (m)${N}"
         else
             i=1
             for v in "${versions[@]}"; do echo "     $i) $v"; i=$((i+1)); done
@@ -1518,7 +1679,10 @@ menu_xray() {
         echo ""
         echo -e "  ${C}🔧 Действия:${N}"
         echo "     m) ввести версию вручную"
-        if [[ "$mode" == "stable" ]]; then
+        echo "     u) своё ядро по ссылке (репозиторий GitHub или прямая ссылка на файл)"
+        if [[ -n "$own" ]]; then
+            echo "     o) вернуть официальные версии (${XRAY_OFFICIAL})"
+        elif [[ "$mode" == "stable" ]]; then
             echo "     a) показать все (с pre-release)"
         else
             echo "     s) только стабильные"
@@ -1536,8 +1700,18 @@ menu_xray() {
             0|q|Q|"") return ;;
             m|M) echo ""; read -rp "  Версия (напр. v26.3.27): " mv || continue
                  if [[ -n "${mv:-}" ]]; then xray_install_version "$mv"; pause; else echo -e "${Y}Ничего не введено.${N}"; sleep 1; fi ;;
-            a|A) mode="all";    mapfile -t versions < <(_xray_list "$mode") ;;
-            s|S) mode="stable"; mapfile -t versions < <(_xray_list "$mode") ;;
+            u|U) echo ""
+                 echo -e "  ${GR}Репозиторий:  https://github.com/владелец/xray-core — в меню появятся его версии${N}"
+                 echo -e "  ${GR}Выпуск:       https://github.com/владелец/xray-core/releases/tag/v1 — сразу поставить его${N}"
+                 echo -e "  ${GR}Файл:         прямая ссылка на Xray-linux-64.zip, .tar.gz или сам xray${N}"
+                 read -rp "  Ссылка: " lk || continue
+                 lk="${lk//[[:space:]]/}"
+                 if [[ -n "$lk" ]]; then xray_from_link "$lk"; mapfile -t versions < <(_xray_list "$mode"); pause
+                 else echo -e "${Y}Ничего не введено.${N}"; sleep 1; fi ;;
+            o|O) if [[ -n "$own" ]]; then rm -f "$XRAY_REPO_FILE"; mode="stable"; mapfile -t versions < <(_xray_list "$mode")
+                 else echo -e "${Y}Неверный выбор.${N}"; sleep 1; fi ;;
+            a|A) [[ -z "$own" ]] && mode="all";    mapfile -t versions < <(_xray_list "$mode") ;;
+            s|S) [[ -z "$own" ]] && mode="stable"; mapfile -t versions < <(_xray_list "$mode") ;;
             r|R) mapfile -t versions < <(_xray_list "$mode") ;;
             d|D) xray_revert; pause ;;
             *) if [[ "$a" =~ ^[0-9]+$ ]] && (( a >= 1 && a <= ${#versions[@]} )); then
@@ -1670,13 +1844,21 @@ COMPOSE
     fi
 }
 
+# Перезапуск и сразу живые логи с момента перезапуска (старые строки не повторяются); Ctrl+C — выход из логов.
+# Без терминала (скрипт, cron) логи не открываются — иначе команда никогда бы не завершилась.
 node_restart() {
     [[ -f /opt/remnanode/docker-compose.yml ]] || { echo -e "${R}Нода не установлена (/opt/remnanode).${N}"; return 1; }
+    local since; since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     echo -e "${C}Перезапускаю ноду...${N}"
     if ( cd /opt/remnanode && docker compose restart ) >/dev/null 2>&1; then
         echo -e "${G}Нода перезапущена.${N}"
+        [[ -t 0 && -t 1 ]] || return 0
+        echo ""
+        node_logs_follow --since "$since"
     else
-        echo -e "${R}Не удалось перезапустить (см. docker compose logs).${N}"
+        echo -e "${R}Не удалось перезапустить. Последние строки логов:${N}"
+        ( cd /opt/remnanode && docker compose logs --tail 30 ) 2>&1
+        return 1
     fi
 }
 
@@ -1762,6 +1944,7 @@ U
 main_menu() {
     local psi_c ss_c warp_c zap_c ch geo_b ipv6_b icmp_b psi_b ss_b warp_b zap_b xray_b logs_b node_in
     while true; do
+        hash -r   # см. hdr: иначе удалённые Psiphon/Selfsteal показываются установленными
         clear
         # Psiphon / Selfsteal: цвет пункта + метка справа.
         if command -v vps-psiphon >/dev/null 2>&1; then psi_c="$G"; psi_b="${G}(установлено)${N}"; else psi_c="$R"; psi_b="${R}(не установлено)${N}"; fi
@@ -1808,7 +1991,7 @@ main_menu() {
         [[ $node_in -eq 0 ]] && echo -e "  a) ${G}➕ Установить ноду${N}"
         echo -e "  9) 🧬 Xray-core (своя версия / дефолт)   ${xray_b}"
         echo -e "  l) 📝 Логи ноды (файлы + ротация)   ${logs_b}"
-        echo -e "  r) 🔄 Перезапустить ноду"
+        echo -e "  r) 🔄 Перезапустить ноду и открыть логи"
         echo -e "  n) ⬆️  Обновить ноду (образ, тег из docker-compose.yml)"
         echo -e "  u) 🗑️  Удалить ноду (полностью)"
         echo ""
@@ -1832,7 +2015,7 @@ main_menu() {
             9) menu_xray ;;
             a|A) if [[ $node_in -eq 0 ]]; then node_install; pause; else echo -e "${Y}Неверный выбор.${N}"; sleep 1; fi ;;
             l|L) menu_node_logs ;;
-            r|R) node_restart; pause ;;
+            r|R) node_restart || pause ;;
             n|N) node_update; pause ;;
             u|U) node_uninstall; pause ;;
             i|I) show_status; pause ;;

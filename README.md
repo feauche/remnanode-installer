@@ -69,7 +69,7 @@ bash <(curl -sL https://raw.githubusercontent.com/feauche/remnanode-installer/ma
 
 🖥️ Нода
   a) Установить ноду — пункт есть, только пока ноды нет (без повторного запуска установщика)
-  9) Xray-core (своя версия / дефолт; показывает ядро, на котором нода работает на самом деле)
+  9) Xray-core (своя версия / дефолт / своё ядро по ссылке; показывает ядро, на котором нода работает на самом деле)
   l) Логи ноды — файлы + ротация (access.log и error.log в /var/log/remnanode, logrotate 50 МБ × 5)
      и живые логи контейнера (docker compose logs -f)
 
@@ -84,7 +84,7 @@ bash <(curl -sL https://raw.githubusercontent.com/feauche/remnanode-installer/ma
 
 - `nodectl` — открыть меню
 - `nodectl status` — краткий статус (сервисы, ядро, состояние ноды)
-- `nodectl restart` — перезапустить ноду
+- `nodectl restart` — перезапустить ноду и сразу открыть её живые логи с момента перезапуска; выход — `Ctrl+C` (из скрипта или cron логи не открываются)
 - `nodectl update` — обновить образ ноды (до тега из `docker-compose.yml`)
 - `nodectl logs` — живые логи контейнера ноды: то же, что `cd /opt/remnanode && docker compose logs -f`; выход — `Ctrl+C`. Дополнительные параметры уходят в `docker compose logs`, например `nodectl logs --tail 100`
 - `nodectl logs access|error [N]` — хвост файлов логов ноды из `/var/log/remnanode` (если включены)
@@ -96,6 +96,17 @@ bash <(curl -sL https://raw.githubusercontent.com/feauche/remnanode-installer/ma
 
 Прямо в меню видно текущее состояние: у геоблока/IPv6/ICMP — галочка/крестик,
 у Psiphon/WARP/zapret2/Selfsteal — «установлено / не установлено», у Xray-core — «из образа / вручную / из панели».
+
+> 🧬 **Своё ядро по ссылке** (пункт `9` → `u`). Можно дать:
+> - **репозиторий GitHub** (`https://github.com/владелец/xray-core` или просто `владелец/xray-core`) — в списке версий
+>   появятся все его выпуски (Releases), включая pre-release; новый выпуск появится в списке сам. Вернуть официальные
+>   версии XTLS — пункт `o`. Репозиторий должен быть открытым;
+> - **ссылку на выпуск** (`…/releases/tag/v1`) — список переключится на этот репозиторий и сразу поставится эта версия;
+> - **прямую ссылку на файл** — `zip`, `tar.gz` или сам `xray`.
+>
+> В выпуске nodectl ищет файл под процессор сервера по именам как у официальных сборок (`Xray-linux-64.zip`,
+> `Xray-linux-arm64-v8a.zip`; подходят и `amd64`/`x86_64`/`aarch64`). Перед заменой ядро проверяется: что это программа
+> под этот процессор и что она запускается. Если нода не поднялась, возвращаются прежние ядро и `docker-compose.yml`.
 
 > ℹ️ **Ядро Xray из панели.** С ноды 3.1 своё ядро можно задать и в панели Remnawave: в JSON профиля
 > конфигурации («Профили» / Config Profiles) раздел `geodata` → `core` (бывает и в сниппете). Тогда нода
