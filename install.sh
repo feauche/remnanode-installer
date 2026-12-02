@@ -1941,8 +1941,259 @@ nodectl — управление нодой и безопасностью
 U
 }
 
+#-------------------------------------------------------------------------------
+# Скрыть порт ноды от сканеров. Порт ноды открыт всему интернету, и любой сканер по сертификату видит, что
+# это нода Remnawave. Два способа, каждый по желанию:
+#  1) проверка имени (SNI_VERIFICATION, нода 3.4+): нода отвечает, только если подключающийся назвал секретное
+#     имя. Его вычисляет из ключа ноды панель (Remnawave 3.3+ и Wave присылают его по умолчанию), остальным
+#     нода обрывает соединение, не показав сертификата;
+#  2) UFW: порт открыт только адресам панели.
+# Проверка настоящая: после изменения нода перезапускается, а после перезапуска Xray на ней стоит, пока его не
+# запустит панель. Запустила — панель проходит; не дождались — всё возвращается как было.
+#-------------------------------------------------------------------------------
+PANEL_IPS_FILE="/etc/$(tok panelips)"
+_node_port() {
+    local p; p=$(_syn_port)
+    [[ "$p" =~ ^[0-9]+$ ]] || p=$(timeout 5 docker exec remnanode printenv NODE_PORT 2>/dev/null)
+    [[ "$p" =~ ^[0-9]+$ ]] && echo "$p"
+}
+_sni_on() { [[ "$(timeout 5 docker exec remnanode printenv SNI_VERIFICATION 2>/dev/null)" == "true" ]]; }
+_panel_only_on() { [[ -s "$PANEL_IPS_FILE" ]]; }
+# Xray запущен — значит, панель подключилась к ноде (сама нода после старта его не запускает).
+_xray_running() { timeout 5 docker exec remnanode sh -c 'cat /proc/[0-9]*/comm 2>/dev/null' 2>/dev/null | grep -qxE 'rw-core|xray'; }
+_node_wait_panel() {   # секунд
+    local i=0 max="${1:-120}"
+    sleep 5
+    while (( i < max )); do
+        _xray_running && return 0
+        sleep 3; i=$((i + 3))
+    done
+    return 1
+}
+
+# Секретное имя: то же вычисление, что у ноды и панели (HKDF-SHA256 от ключа JWT и сертификата CA из SECRET_KEY).
+_sni_name() {
+    timeout 5 docker exec remnanode printenv SECRET_KEY 2>/dev/null | python3 -c '
+import sys, json, base64, re, hmac, hashlib
+raw = sys.stdin.read().strip().strip("\"")
+p = json.loads(base64.b64decode(raw + "=" * (-len(raw) % 4)))
+canon = lambda pem: re.sub(r"[^A-Za-z0-9+/=]", "", re.sub(r"-----[^-]+-----", "", pem.replace("\\n", "\n")))
+ikm = (canon(p["jwtPublicKey"]) + canon(p["caCertPem"])).encode()
+prk = hmac.new(b"\0" * 32, ikm, hashlib.sha256).digest()
+okm, t, i = b"", b"", 1
+while len(okm) < 22:
+    t = hmac.new(prk, t + b"rw-v1" + bytes([i]), hashlib.sha256).digest(); okm += t; i += 1
+print("%s.%s.%s" % (okm[:16].hex(), okm[16:21].hex(), ["com", "net", "org", "io", "dev", "app"][okm[21] % 6]))' 2>/dev/null
+}
+# Отдаёт ли нода сертификат на порту с таким именем (пустое имя — без имени вовсе, как сканер).
+_sni_probe() {   # порт имя
+    local o
+    if [[ -n "$2" ]]; then
+        o=$(timeout 8 openssl s_client -connect "127.0.0.1:$1" -servername "$2" </dev/null 2>/dev/null)
+    else
+        o=$(timeout 8 openssl s_client -connect "127.0.0.1:$1" -noservername </dev/null 2>/dev/null)
+    fi
+    grep -q -- '-----BEGIN CERTIFICATE-----' <<<"$o"
+}
+
+# Записать или убрать переменную окружения ноды: в списке environment: docker-compose.yml, а если нода
+# берёт переменные из .env (env_file) — там.
+_node_env() {   # set|del ИМЯ [ЗНАЧЕНИЕ]
+    python3 - "$NODE_COMPOSE" "/opt/remnanode/.env" "$@" <<'PY'
+import sys, re, os
+compose, envf, action, key = sys.argv[1:5]
+val = sys.argv[5] if len(sys.argv) > 5 else ""
+c = open(compose).read()
+line_rx = re.compile(r'^(\s*)-\s*["\']?' + re.escape(key) + r'=.*$|^(\s+)' + re.escape(key) + r':.*$', re.M)
+if line_rx.search(c) or re.search(r'^    environment:', c, re.M):
+    c2 = line_rx.sub('', c) if action == 'del' else None
+    if action == 'del':
+        c = re.sub(r'\n\s*\n(?=\s)', '\n', c2) if c2 != c else c
+    else:
+        m = line_rx.search(c)
+        if m:
+            ind = m.group(1) if m.group(1) is not None else None
+            new = (m.group(1) + "- %s=%s" % (key, val)) if ind is not None else (m.group(2) + "%s: \"%s\"" % (key, val))
+            c = c[:m.start()] + new + c[m.end():]
+        else:
+            em = re.search(r'^    environment:[ \t]*\n', c, re.M)
+            rest = c[em.end():]
+            first = re.match(r'^(\s+)(-\s*)?\S', rest)
+            if not first or len(first.group(1)) <= 4:
+                print("environment в docker-compose.yml пустой или в одну строку", file=sys.stderr); sys.exit(4)
+            ind = first.group(1)
+            new = ind + ("- %s=%s" % (key, val) if first.group(2) else "%s: \"%s\"" % (key, val))
+            c = c[:em.end()] + new + "\n" + rest
+    open(compose, 'w').write(c); print("compose"); sys.exit(0)
+if re.search(r'^    env_file:', c, re.M) and os.path.isfile(envf):
+    e = open(envf).read()
+    rx = re.compile(r'^' + re.escape(key) + r'=.*\n?', re.M)
+    e = rx.sub('', e)
+    if action == 'set':
+        e = (e if e.endswith('\n') or not e else e + '\n') + "%s=%s\n" % (key, val)
+    open(envf, 'w').write(e); print("env"); sys.exit(0)
+print("не нашёл в docker-compose.yml ни environment:, ни env_file с .env", file=sys.stderr); sys.exit(3)
+PY
+}
+
+# Включить/выключить проверку имени. Аргумент on|off.
+sni_toggle() {
+    local want="$1" port name online="" a tmp rc
+    [[ -f "$NODE_COMPOSE" ]] || { echo -e "${R}Нода не установлена.${N}"; return 1; }
+    command -v python3 >/dev/null 2>&1 || { echo -e "${R}Нужен python3.${N}"; return 1; }
+    command -v openssl >/dev/null 2>&1 || { echo -e "${R}Нужен openssl (apt install openssl).${N}"; return 1; }
+    docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^remnanode$' || { echo -e "${R}Контейнер remnanode не запущен.${N}"; return 1; }
+    port=$(_node_port); [[ -n "$port" ]] || { echo -e "${R}Не знаю порт ноды.${N}"; return 1; }
+    if [[ "$want" == "on" ]]; then
+        if timeout 5 docker exec remnanode test -d /opt/app/dist && ! timeout 10 docker exec remnanode grep -rqs SNI_VERIFICATION /opt/app/dist; then
+            echo -e "${R}Эта версия ноды не умеет проверять имя — нужна нода 3.4 или новее.${N} ${GR}Обновите ноду (пункт n) и повторите.${N}"; return 1
+        fi
+        name=$(_sni_name)
+        [[ "$name" =~ ^[0-9a-f]{32}\.[0-9a-f]{10}\.[a-z]+$ ]] || { echo -e "${R}Не удалось прочитать ключ ноды (SECRET_KEY) — ничего не менял.${N}"; return 1; }
+    fi
+    _xray_running && online=1
+    if [[ -z "$online" ]]; then
+        echo -e "${Y}Xray на ноде сейчас не запущен${N} — по нему nodectl понимает, что панель на связи (нода выключена в панели или панель недоступна)."
+        echo -e "${GR}Проверить, что панель пройдёт, не получится — проверю только, что нода скрыта от чужих.${N}"
+        read -rp "  Продолжить? [y/N]: " a || return 0
+        case "${a:-}" in y|Y|yes|YES|д|Д|да|Да|ДА) ;; *) echo "Отменено."; return 0 ;; esac
+    fi
+    tmp=$(mktemp -d)
+    cp -p "$NODE_COMPOSE" "$tmp/compose"; [[ -f /opt/remnanode/.env ]] && cp -p /opt/remnanode/.env "$tmp/env"
+    _sni_undo() {
+        cp -p "$tmp/compose" "$NODE_COMPOSE"; [[ -f "$tmp/env" ]] && cp -p "$tmp/env" /opt/remnanode/.env
+        if _node_recreate >/dev/null; then echo -e "${Y}Вернул как было, нода перезапущена.${N}"
+        else echo -e "${R}Вернул файлы, но нода не поднялась — проверьте: cd /opt/remnanode && docker compose up -d${N}"; fi
+        rm -rf "$tmp"
+    }
+    if [[ "$want" == "on" ]]; then _node_env set SNI_VERIFICATION true >/dev/null; else _node_env del SNI_VERIFICATION >/dev/null; fi
+    rc=$?
+    [[ $rc -eq 0 ]] || { rm -rf "$tmp"; echo -e "${R}Не удалось изменить настройки ноды — ничего не менял.${N}"; return 1; }
+    echo -e "${C}Пересоздаю контейнер (VPN на этой ноде прервётся на 10–30 секунд)...${N}"
+    _node_recreate; rc=$?
+    if [[ $rc -ne 0 ]]; then _node_restore "$tmp/compose" "$rc"; [[ -f "$tmp/env" ]] && cp -p "$tmp/env" /opt/remnanode/.env; rm -rf "$tmp"; return 1; fi
+    if [[ "$want" == "on" ]]; then
+        local i=0
+        until _sni_probe "$port" "$name"; do
+            i=$((i + 2)); (( i > 40 )) && break; sleep 2
+        done
+        if (( i > 40 )); then
+            echo -e "${R}Нода не отвечает даже на секретное имя.${N}"; _sni_undo; return 1
+        fi
+        if _sni_probe "$port" "" || _sni_probe "$port" "example.com"; then
+            echo -e "${R}Нода по-прежнему показывает сертификат без секретного имени — проверка не включилась.${N}"; _sni_undo; return 1
+        fi
+        echo -e "${G}✓${N} Без секретного имени нода обрывает соединение, сертификат не показывает."
+    fi
+    if [[ -n "$online" ]]; then
+        echo -e "${C}Жду, пока панель снова подключится к ноде (до 2 минут)...${N}"
+        if ! _node_wait_panel 120; then
+            echo -e "${R}Панель за 2 минуты не подключилась к ноде.${N}"
+            [[ "$want" == "on" ]] && echo -e "${GR}Похоже, панель не присылает секретное имя (у Remnawave оно с версии 3.3, настройка SERVICE_SNI_VERIFICATION) или была недоступна.${N}"
+            _sni_undo; return 1
+        fi
+        echo -e "${G}✓${N} Панель подключилась и запустила Xray — нода в работе."
+    fi
+    rm -rf "$tmp"
+    if [[ "$want" == "on" ]]; then echo -e "${G}Порт ${port} скрыт: сканеры больше не видят, что здесь нода.${N}"
+    else echo -e "${Y}Проверка имени выключена: порт ${port} снова показывает сертификат всем.${N}"; fi
+}
+
+# Адреса, с которых сейчас подключена панель (ждём до 20 с: панель ходит к ноде каждые несколько секунд).
+_panel_peer_ips() {   # порт
+    local i ips=""
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        ips=$(ss -Htn state established "( sport = :$1 )" 2>/dev/null | awk '{print $4}' \
+            | sed -E 's/^\[//; s/\]?:[0-9]+$//; s/^::ffff://' | grep -vE '^(127\.|::1$)' | sort -u)
+        [[ -n "$ips" ]] && { echo "$ips"; return 0; }
+        sleep 2
+    done
+    return 1
+}
+
+# Порт ноды только для адресов панели (on) или снова для всех (off).
+panel_only_toggle() {
+    local want="$1" port ips ip a ok=1
+    [[ -f "$NODE_COMPOSE" ]] || { echo -e "${R}Нода не установлена.${N}"; return 1; }
+    command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active' || { echo -e "${R}UFW не включён — этот способ работает через него.${N}"; return 1; }
+    port=$(_node_port); [[ -n "$port" ]] || { echo -e "${R}Не знаю порт ноды.${N}"; return 1; }
+    if [[ "$want" == "off" ]]; then
+        _panel_only_on || { echo -e "${Y}Порт и так открыт для всех.${N}"; return 0; }
+        ufw allow "${port}/tcp" comment 'app' >/dev/null
+        while read -r ip; do
+            [[ -n "$ip" ]] && ufw delete allow proto tcp from "$ip" to any port "$port" >/dev/null 2>&1
+        done < "$PANEL_IPS_FILE"
+        rm -f "$PANEL_IPS_FILE"
+        echo -e "${Y}Порт ${port} снова открыт для всех.${N}"; return 0
+    fi
+    _xray_running || { echo -e "${R}Xray на ноде не запущен — панель сейчас не подключена, проверить её адрес и доступ нельзя.${N}"; return 1; }
+    echo -e "${C}Смотрю, откуда подключается панель...${N}"
+    ips=$(_panel_peer_ips "$port")
+    if [[ -n "$ips" ]]; then
+        echo -e "  Панель подключается с: ${C}$(echo $ips)${N}"
+    else
+        echo -e "${Y}За 20 секунд панель не подключилась к порту ${port}.${N}"
+    fi
+    read -rp "  Адреса панели через пробел (Enter — как показано): " a || return 0
+    [[ -n "${a// /}" ]] && ips=$(tr ' ,' '\n\n' <<<"$a" | grep -v '^$' | sort -u)
+    [[ -n "$ips" ]] || { echo "Отменено."; return 0; }
+    while read -r ip; do
+        python3 -c 'import ipaddress,sys; ipaddress.ip_address(sys.argv[1])' "$ip" 2>/dev/null || { echo -e "${R}Не адрес: ${ip}${N}"; return 1; }
+    done <<<"$ips"
+    echo -e "${Y}Если адрес панели сменится, нода уйдёт в офлайн${N} — тогда откройте порт снова этим же пунктом."
+    read -rp "  Открыть порт ${port} только для этих адресов? [y/N]: " a || return 0
+    case "${a:-}" in y|Y|yes|YES|д|Д|да|Да|ДА) ;; *) echo "Отменено."; return 0 ;; esac
+    printf '%s\n' "$ips" > "$PANEL_IPS_FILE"; chmod 0600 "$PANEL_IPS_FILE"
+    while read -r ip; do
+        ufw allow proto tcp from "$ip" to any port "$port" comment 'app-panel' >/dev/null || ok=""
+    done <<<"$ips"
+    [[ -n "$ok" ]] || { echo -e "${R}UFW не принял правило — возвращаю.${N}"; panel_only_toggle off; return 1; }
+    ufw delete allow "${port}/tcp" >/dev/null 2>&1
+    # Проверка: перезапуск рвёт соединения панели, и ей нужно подключиться заново — уже через новые правила.
+    echo -e "${C}Перезапускаю ноду, чтобы проверить, что панель проходит (VPN прервётся на 10–30 секунд)...${N}"
+    ( cd /opt/remnanode && docker compose restart ) >/dev/null 2>&1
+    if _node_wait_panel 120; then
+        echo -e "${G}✓${N} Панель подключилась заново. ${G}Порт ${port} открыт только для: $(echo $ips).${N}"
+    else
+        echo -e "${R}Панель за 2 минуты не подключилась — открываю порт для всех обратно.${N}"
+        panel_only_toggle off
+        ( cd /opt/remnanode && docker compose restart ) >/dev/null 2>&1
+        return 1
+    fi
+}
+
+menu_hide_port() {
+    local a port
+    while true; do
+        hdr "Скрыть порт ноды от сканеров"
+        port=$(_node_port)
+        echo -e "  ${GR}Порт ноды ${port:-?} нужен только панели, но открыт всему интернету: по сертификату на нём${N}"
+        echo -e "  ${GR}любой сканер видит, что здесь нода. Клиенты VPN этим портом не пользуются.${N}"
+        echo ""
+        if _sni_on; then echo -e "  Проверка имени:      ${G}✅ включена${N}"; else echo -e "  Проверка имени:      ${GR}⚪ выключена${N}"; fi
+        if _panel_only_on; then echo -e "  Только для панели:   ${G}✅ $(tr '\n' ' ' < "$PANEL_IPS_FILE")${N}"; else echo -e "  Только для панели:   ${GR}⚪ порт открыт всем${N}"; fi
+        echo ""
+        if _sni_on; then echo "  1) Выключить проверку имени"
+        else echo "  1) Включить проверку имени — нода отвечает только панели (нужна нода 3.4+)"; fi
+        if _panel_only_on; then echo "  2) Открыть порт для всех"
+        else echo "  2) Открыть порт только для адреса панели (UFW)"; fi
+        echo ""
+        echo -e "  ${GR}После каждого изменения nodectl перезапускает ноду и ждёт, что панель снова подключится;${N}"
+        echo -e "  ${GR}не подключилась за 2 минуты — возвращает как было.${N}"
+        echo ""
+        echo "  0) Назад"
+        read -rp "$PROMPT" a || return
+        case "${a:-}" in
+            1) echo ""; if _sni_on; then sni_toggle off; else sni_toggle on; fi; pause ;;
+            2) echo ""; if _panel_only_on; then panel_only_toggle off; else panel_only_toggle on; fi; pause ;;
+            0|q|"") return ;;
+            *) echo -e "${Y}Неверный выбор.${N}"; sleep 1 ;;
+        esac
+    done
+}
+
 main_menu() {
-    local psi_c ss_c warp_c zap_c ch geo_b ipv6_b icmp_b psi_b ss_b warp_b zap_b xray_b logs_b node_in
+    local psi_c ss_c warp_c zap_c ch geo_b ipv6_b icmp_b psi_b ss_b warp_b zap_b xray_b logs_b node_in hide_b
     while true; do
         hash -r   # см. hdr: иначе удалённые Psiphon/Selfsteal показываются установленными
         clear
@@ -1963,6 +2214,12 @@ main_menu() {
         elif _panel_core_on; then xray_b="${Y}(из панели)${N}"
         elif _xray_custom_on; then xray_b="${Y}(вручную)${N}"
         else xray_b="${G}(из образа)${N}"; fi
+        # Порт ноды: скрыт проверкой имени и/или открыт только панели.
+        if [[ ! -f "$NODE_COMPOSE" ]]; then hide_b="${GR}(нет ноды)${N}"
+        elif _sni_on && _panel_only_on; then hide_b="${G}✅ имя + только панель${N}"
+        elif _sni_on; then hide_b="${G}✅ проверка имени${N}"
+        elif _panel_only_on; then hide_b="${G}✅ только панель${N}"
+        else hide_b="${GR}⚪ открыт всем${N}"; fi
         # Логи ноды: файлы с ротацией / внутри контейнера.
         if [[ ! -f "$NODE_COMPOSE" ]]; then logs_b="${GR}(нет ноды)${N}"
         elif _logs_on; then logs_b="${G}✅ файлы + ротация${N}"
@@ -1989,6 +2246,7 @@ main_menu() {
         echo ""
         echo -e "${GR}──── 🖥️  Нода ────${N}"
         [[ $node_in -eq 0 ]] && echo -e "  a) ${G}➕ Установить ноду${N}"
+        echo -e "  h) 🙈 Скрыть порт ноды от сканеров   ${hide_b}"
         echo -e "  9) 🧬 Xray-core (своя версия / дефолт)   ${xray_b}"
         echo -e "  l) 📝 Логи ноды (файлы + ротация)   ${logs_b}"
         echo -e "  r) 🔄 Перезапустить ноду и открыть логи"
@@ -2013,6 +2271,7 @@ main_menu() {
             w|W) menu_warp ;;
             z|Z) menu_zapret ;;
             9) menu_xray ;;
+            h|H) if [[ -f "$NODE_COMPOSE" ]]; then menu_hide_port; else echo -e "${Y}Нода не установлена.${N}"; sleep 1; fi ;;
             a|A) if [[ $node_in -eq 0 ]]; then node_install; pause; else echo -e "${Y}Неверный выбор.${N}"; sleep 1; fi ;;
             l|L) menu_node_logs ;;
             r|R) node_restart || pause ;;
